@@ -9,12 +9,12 @@ while sufficiently approximating a uniform shuffle within few iterations.
 ```python
 import povs
 
-# A numpy array or PyTorch tensor on CPU or CUDA device
+# A numpy array, numpy memmap or PyTorch tensor on CPU or CUDA device
 dataset = ...
 
 # Shuffle the dataset in place
 povs.shuffle(
-    dataset,  # A numpy array or PyTorch tensor on CPU or CUDA device
+    dataset,  # A numpy array, numpy memmap or PyTorch tensor on CPU or CUDA device
     iterations=3,
     options=povs.Options(virtual_block_size=2),  # Optional: specify full or partial algorithm options.
                                                  # Unspecified parameters are chosen automatically.

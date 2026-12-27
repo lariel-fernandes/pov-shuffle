@@ -60,20 +60,25 @@ def povs_preflight(
     data: np.ndarray | torch.Tensor,
     iterations: int,
     options: Options,
+    for_cuda_kernel: bool = True,
 ) -> None:
-    """Common validations and preparations before running any POV Shuffle implementation."""
+    """Common validations and preparations before running any POV Shuffle implementation.
+
+    :param for_cuda_kernel: Whether to require a physical block size that is a power of 2 and memory-aligned offsets.
+    """
 
     assert data.ndim >= 1, f"dataset must have at least one dimension, but has {data.ndim}"
     assert (deck_size := data.shape[0]) >= 2, f"dataset must have at least 2 instances, but has {deck_size}"
     assert iterations >= 1, f"iterations ({iterations}) must be at least 1"
     _validate_vblock_size(options.virtual_block_size)
-    pblock = _validate_pblock_size(options.physical_block_size)
+    pblock = _validate_pblock_size(options.physical_block_size, power_of_2=for_cuda_kernel)
     _validate_offsets(
         options.offsets,
         deck_size=deck_size,
         instance_size=get_instance_size(data),
         dtype_bytes=get_dtype_bytes(data),
         pblock_size=pblock,
+        aligned=for_cuda_kernel,
     )
 
 
@@ -84,9 +89,9 @@ def _validate_vblock_size(vblock_size: int | None) -> int:
     return vblock_size
 
 
-def _validate_pblock_size(pblock_size: int | None) -> int:
+def _validate_pblock_size(pblock_size: int | None, power_of_2: bool = True) -> int:
     assert pblock_size is not None, "pblock size must be specified"
-    assert is_power_of_2(pblock_size), f"pblock size ({pblock_size}) must be a power of 2"
+    assert not power_of_2 or is_power_of_2(pblock_size), f"pblock size ({pblock_size}) must be a power of 2"
     assert pblock_size >= MIN_PBLOCK_SIZE, f"pblock size ({pblock_size}) must be at least {MIN_PBLOCK_SIZE}"
     return pblock_size
 
@@ -97,6 +102,7 @@ def _validate_offsets(
     instance_size: int,
     dtype_bytes: int,
     pblock_size: int,
+    aligned: bool = True,
 ) -> None:
     assert offsets is not None, "offsets must be specified"
     assert len(offsets) >= MIN_OFFSETS, f"at least {MIN_OFFSETS} offsets must be specified"
@@ -112,7 +118,7 @@ def _validate_offsets(
         prefix = f"offset at index {i} ({offset})"
         assert less_than_deck_size, f"{prefix} must be less than deck size {deck_size}"
         assert zero_or_not_divisible_by_pblk, f"{prefix} must be zero or not divisible by pblock size {pblock_size}"
-        assert preserves_alignment, (
+        assert not aligned or preserves_alignment, (
             f"{prefix} * instance_bits ({instance_bits}) must be a multiple of the minimum memory alignment ({MIN_MEM_ALIGNMENT_BITS}bits)"
         )
 

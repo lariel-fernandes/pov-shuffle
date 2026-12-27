@@ -6,16 +6,20 @@ import numpy as np
 import torch
 
 from .common import (
-    choose_offsets,
     get_block_counts,
     get_dtype_bytes,
     get_instance_size,
     povs_preflight,
     purge_dependent_param,
 )
-from .constants import MAX_SEED, MIN_CUDA_ARCH, MIN_SEED, MIN_VBLOCK_SIZE
-from .numpy import _safe_read_arr, _safe_set_arr
-from .torch import _choose_pblock_size, _choose_thr_block_size, _validate_thr_block_size
+from .constants import (
+    MEMMAP_GPU_MEM_FRACTION,
+    MEMMAP_MAX_AUTO_BATCH_BYTES,
+    MIN_PBLOCK_SIZE,
+    MIN_VBLOCK_SIZE,
+    RANDPERM_INDEX_BYTES,
+    RANDPERM_PEAK_BYTES,
+)
 from .types import Options
 from .utils import numpy_to_torch_dtype
 
@@ -26,14 +30,17 @@ def shuffle(
     options: Options | None,
     seed: int,
 ) -> None:
-    """POV Shuffle implementation for `numpy.memmap` with batch processing via PyTorch on CUDA.
+    """POV Shuffle implementation for `numpy.memmap`, with PyTorch on GPU memory.
+
+    Virtual blocks are processed in batches: each batch is loaded from the memmap to the GPU, where every
+    virtual block is shuffled with a random permutation, then written back to its physical blocks in the memmap.
 
     :param data: Memmap file wrapper to shuffle in place along the axis 0.
     :param iterations: Number of shuffling iterations to perform.
     :param options: POV Shuffle algorithm options.
     :param seed: Random seed.
     """
-    from ._cuda import torch_binding
+    _check_cuda()
 
     options = typing.cast(
         "_MemmapOptions",
@@ -42,100 +49,38 @@ def shuffle(
 
     preflight(data, iterations, options)
 
-    device = options.memmap_cuda_device_id
+    device = torch.device("cuda", options.memmap_cuda_device_id)
+    rng = np.random.default_rng(seed)
     generator = torch.Generator(device=device).manual_seed(seed)
-
-    instances_per_vblock = options.virtual_block_size * options.physical_block_size
     n_pblocks, n_vblocks = get_block_counts(**options._asdict(), deck_size=len(data))
-    num_batches = math.ceil(n_vblocks / options.memmap_batch_size)
 
-    pblk_size = options.physical_block_size
-    last_pblock_deficit = n_pblocks * pblk_size - len(data)  # zero if deck_size is divisible by pblk_size
+    vbid_2_bids = np.arange(n_vblocks * options.virtual_block_size).reshape((n_vblocks, options.virtual_block_size))
+    vbid_2_bids[vbid_2_bids >= n_pblocks] = -1
 
-    batch_data = torch.empty(
-        (options.memmap_batch_size * instances_per_vblock, get_instance_size(data)),
-        device=device,
-        dtype=numpy_to_torch_dtype(data.dtype),
-    )  # Batch instances on device memory
-    cpu_buffer = np.empty(batch_data.shape, dtype=data.dtype)  # Buffer of `batch_data` on CPU RAM
+    # GPU buffer for a batch of virtual blocks, reused across all of them
+    batch_size = min(options.memmap_batch_size, n_vblocks)
+    buffer_size = min(batch_size * options.virtual_block_size * options.physical_block_size, len(data))
+    buffer = torch.empty((buffer_size, *data.shape[1:]), device=device, dtype=numpy_to_torch_dtype(data.dtype))
+
+    # With many blocks per batch, gather them on RAM to do a single GPU transfer instead of a small one per block
+    staging = torch.empty(buffer.shape, dtype=buffer.dtype) if batch_size > 1 else None
 
     for _ in range(iterations):
-        vbid_2_bids = torch.randperm(
-            n_vblocks * options.virtual_block_size, device=device, dtype=torch.int64, generator=generator
-        ).reshape(n_vblocks, options.virtual_block_size)
-        vbid_2_bids[vbid_2_bids >= n_pblocks] = -1
+        rng.shuffle(vbid_2_bids.ravel())
+        offset = options.offsets[rng.integers(0, len(options.offsets))]  # Sample a pblocks start offset
 
-        # Move the vblock that has the smaller pblock to the end, and that pblock within it to the last position
-        # This ensures that we only need to handle the last pblock deficit in the tail of the last batch
-        if last_pblock_deficit > 0:
-            row_idx, col_idx = (vbid_2_bids == n_pblocks - 1).nonzero(as_tuple=False)[0].tolist()
-            last_row, last_col = n_vblocks - 1, options.virtual_block_size - 1
-            if row_idx != last_row:
-                vbid_2_bids[[row_idx, last_row]] = vbid_2_bids[[last_row, row_idx]]
-                row_idx = last_row
-            if col_idx != last_col:
-                vbid_2_bids[row_idx, [col_idx, last_col]] = vbid_2_bids[row_idx, [last_col, col_idx]]
-
-        offset = options.offsets[
-            int(torch.randint(len(options.offsets), (1,), device=device, generator=generator).item())
-        ]
-
-        for i in range(num_batches):
-            is_last_batch = i == num_batches - 1
-            batch_assignments = vbid_2_bids[i * options.memmap_batch_size : (i + 1) * options.memmap_batch_size, :]
-
-            num_vblks_in_batch = len(batch_assignments)
-            instances_in_batch = instances_per_vblock * num_vblks_in_batch - (
-                last_pblock_deficit if is_last_batch else 0
+        for i in range(0, n_vblocks, batch_size):
+            _shuffle_batch(
+                data, vbid_2_bids[i : i + batch_size], offset, options.physical_block_size, buffer, staging, generator
             )
 
-            batch_data_slice = batch_data[:instances_in_batch]
-            cpu_buffer_slice = cpu_buffer[:instances_in_batch]
-
-            seeds = torch.randint(
-                MIN_SEED, MAX_SEED, size=(num_vblks_in_batch,), device=device, dtype=torch.int32, generator=generator
-            )
-
-            proxy_assignments = torch.arange(0, batch_assignments.numel(), device=device, dtype=torch.int64).reshape(
-                batch_assignments.shape
-            )
-            proxy_assignments[batch_assignments == -1] = -1
-
-            for proxy_pbid, pbid in enumerate(batch_assignments.ravel()):
-                if pbid != -1:
-                    pblk_data = _safe_read_arr(data, offset, int(pbid) * pblk_size, pblk_size)
-                    start = proxy_pbid * pblk_size
-                    cpu_buffer_slice[start : start + len(pblk_data)] = pblk_data.reshape(len(pblk_data), -1)
-            batch_data_slice.copy_(torch.from_numpy(cpu_buffer_slice))
-
-            torch_binding(
-                batch_data_slice,
-                proxy_assignments,
-                seeds,
-                0,  # offset has already been accounted for when loading the instances
-                options.physical_block_size,
-                options.virtual_block_size,
-                options.gpu_thread_block_size,
-            )
-
-            torch.from_numpy(cpu_buffer_slice).copy_(batch_data_slice)
-            for proxy_pbid, pbid in enumerate(batch_assignments.ravel()):
-                if pbid != -1:
-                    is_last_pblock = is_last_batch and proxy_pbid == len(batch_assignments.ravel()) - 1
-                    instances_to_save = pblk_size - (last_pblock_deficit if is_last_pblock else 0)
-                    start = proxy_pbid * pblk_size
-                    end = start + instances_to_save
-                    pblk_data = cpu_buffer_slice[start:end].reshape(instances_to_save, *data.shape[1:])
-                    _safe_set_arr(data, offset, int(pbid) * pblk_size, pblk_data)
-
-            data.flush()
+        data.flush()
 
 
 class _MemmapOptions(Options):
     virtual_block_size: int
     physical_block_size: int
     offsets: list[int]
-    gpu_thread_block_size: int
     memmap_batch_size: int
     memmap_cuda_device_id: int
 
@@ -144,7 +89,6 @@ def options_is_complete(options: Options | None) -> bool:
     return options is not None and None not in (
         options.virtual_block_size,
         options.physical_block_size,
-        options.gpu_thread_block_size,
         options.offsets,
         options.memmap_batch_size,
         options.memmap_cuda_device_id,
@@ -156,55 +100,43 @@ def optim_options_for_dataset(
     options: Options | None,
 ) -> Options:
     """Choose POV Shuffle options for dataset."""
+    _check_cuda()
     options = options or Options()
 
     if options_is_complete(options):
         warnings.warn("All parameters already specified, skipping optimization")
         return options
 
+    if options.physical_block_size is None and options.offsets is not None:
+        options = purge_dependent_param(options, "physical_block_size", "offsets")
+
     instance_size = get_instance_size(data)
     dtype_bytes = get_dtype_bytes(data)
-
-    if options.virtual_block_size is None:
-        if options.physical_block_size is not None:
-            purge_dependent_param(options, "virtual_block_size", "physical_block_size")
-        if options.gpu_thread_block_size is not None:
-            purge_dependent_param(options, "virtual_block_size", "gpu_thread_block_size")
-        if options.memmap_batch_size is not None:
-            purge_dependent_param(options, "virtual_block_size", "memmap_batch_size")
-
-    if options.physical_block_size is None:
-        if options.offsets is not None:
-            purge_dependent_param(options, "physical_block_size", "offsets")
-        if options.memmap_batch_size is not None:
-            purge_dependent_param(options, "physical_block_size", "memmap_batch_size")
 
     return Options(
         memmap_cuda_device_id=(device_id := options.memmap_cuda_device_id or 0),
         virtual_block_size=(vblk := options.virtual_block_size or MIN_VBLOCK_SIZE),
         physical_block_size=(
-            pblk := options.physical_block_size or _choose_pblock_size(instance_size, dtype_bytes, vblk, device_id)
+            pblk := options.physical_block_size
+            or _choose_pblock_size(
+                deck_size=data.shape[0],
+                instance_size=instance_size,
+                dtype_bytes=dtype_bytes,
+                vblock_size=vblk,
+                batch_size=options.memmap_batch_size or 1,
+                device_id=device_id,
+            )
         ),
-        memmap_batch_size=_choose_batch_size(
-            device_id,
-            instance_size=instance_size,
-            dtype_bytes=dtype_bytes,
-            virtual_block_size=vblk,
-            physical_block_size=pblk,
-        ),
-        gpu_thread_block_size=_choose_thr_block_size(
+        memmap_batch_size=options.memmap_batch_size
+        or _choose_batch_size(
+            deck_size=data.shape[0],
             instance_size=instance_size,
             dtype_bytes=dtype_bytes,
             vblock_size=vblk,
             pblock_size=pblk,
             device_id=device_id,
         ),
-        offsets=choose_offsets(
-            deck_size=data.shape[0],
-            instance_size=instance_size,
-            dtype_bytes=dtype_bytes,
-            pblock_size=pblk,
-        ),
+        offsets=options.offsets or _choose_offsets(deck_size=data.shape[0], pblock_size=pblk),
     )
 
 
@@ -213,32 +145,148 @@ def preflight(
     iterations: int,
     options: _MemmapOptions,
 ) -> None:
-    """Preflight checks for POV Shuffle on torch tensors."""
+    """Preflight checks for POV Shuffle on memmaps."""
+    dtypes = (np.bool_, np.uint8, np.int8, np.int16, np.int32, np.int64, np.float16, np.float32, np.float64)
+    assert data.dtype in dtypes, f"Invalid dtype {data.dtype}, must be one of {dtypes}"
+    assert data.flags.writeable, "memmap must be writeable, but was opened in read-only mode"
+    assert options.memmap_batch_size >= 1, f"memmap batch size ({options.memmap_batch_size}) must be at least 1"
+    povs_preflight(data, iterations, options, for_cuda_kernel=False)
 
-    # Dataset preflight  # In sync with: src/povs/__cuda/binds/torch.cpp — dataset preflight
-    dtypes = (np.float16, np.float32, np.float64, np.int32, np.int64)
-    assert (device_id := options.memmap_cuda_device_id) != -1, "Device must be CUDA"
-    assert data.dtype in dtypes, f"Invalid dtype {data.dtype.__str__()}, must be one of {dtypes}"
 
-    # Device preflight  # In sync with: src/povs/__cuda/lib/povs.cu — device preflight
-    dev = torch.cuda.get_device_properties(device_id)
-    assert (arch := (dev.major, dev.minor)) >= MIN_CUDA_ARCH, f"CUDA arch {arch} must be at least {MIN_CUDA_ARCH}"
+def _check_cuda() -> None:
+    assert torch.cuda.is_available(), (
+        "Shuffling a memmap requires a CUDA device. To shuffle it on CPU, pass `np.asarray(data)` instead"
+    )
 
-    # Standard preflight  # In sync with: src/povs/__cuda/lib/povs.cu — standard preflight
-    povs_preflight(data, iterations, options)
 
-    # GPU thread-block preflight  # In sync with: src/povs/__cuda/lib/povs.cu — thread-block preflight
-    _validate_thr_block_size(options.gpu_thread_block_size, options.physical_block_size, options.virtual_block_size)
+def _shuffle_batch(
+    data: np.memmap,
+    vblocks: np.ndarray,
+    offset: int,
+    pblock_size: int,
+    buffer: torch.Tensor,
+    staging: torch.Tensor | None,
+    generator: torch.Generator,
+) -> None:
+    """Shuffle a batch of virtual blocks on GPU memory, given the IDs of the physical blocks in each of them."""
+
+    # Views on the memmap, so copies happen directly from/to the file mapping
+    chunks = []
+    vblock_sizes = []
+    for bids in vblocks:
+        vblock_chunks = [
+            torch.from_numpy(np.asarray(data[chunk]))
+            for bid in bids
+            if bid != -1
+            for chunk in _get_pblock_slices(len(data), offset, int(bid) * pblock_size, pblock_size)
+        ]
+        chunks.extend(vblock_chunks)
+        vblock_sizes.append(sum(map(len, vblock_chunks)))
+
+    batch = buffer[: sum(vblock_sizes)]
+    host = batch if staging is None else staging[: len(batch)]
+    host_chunks = host.split([len(chunk) for chunk in chunks])
+
+    for chunk, host_chunk in zip(chunks, host_chunks):
+        host_chunk.copy_(chunk)
+    if staging is not None:
+        batch.copy_(host)
+
+    # Indexing creates a permuted copy before the assignment, so memory usage peaks at 2x the batch
+    batch[:] = batch[_get_batch_permutation(vblock_sizes, generator)]
+
+    if staging is not None:
+        host.copy_(batch)
+    for chunk, host_chunk in zip(chunks, host_chunks):
+        chunk.copy_(host_chunk)
+
+
+def _get_batch_permutation(vblock_sizes: list[int], generator: torch.Generator) -> torch.Tensor:
+    """Get a permutation of a batch that shuffles each of its contiguous virtual blocks independently."""
+    device = generator.device
+    perm = torch.randperm(sum(vblock_sizes), device=device, generator=generator)
+    if len(vblock_sizes) == 1:
+        return perm
+
+    # Regroup the permuted instances by virtual block, preserving their random order within each one
+    vbids = torch.arange(len(vblock_sizes), device=device, dtype=torch.int32)
+    vbids = vbids.repeat_interleave(torch.tensor(vblock_sizes, device=device), output_size=len(perm))[perm]
+    return perm[torch.argsort(vbids, stable=True)]
+
+
+def _get_pblock_slices(deck_size: int, offset: int, start: int, length: int) -> list[slice]:
+    """Get the slices covering a physical block of an offset array: one, or two if it wraps around the end."""
+    length = min(length, deck_size - start)  # The last physical block may be partial
+    start = (start + offset) % deck_size
+    end = start + length
+
+    if end <= deck_size:
+        return [slice(start, end)]
+    return [slice(start, deck_size), slice(0, end - deck_size)]
+
+
+def _choose_pblock_size(
+    deck_size: int,
+    instance_size: int,
+    dtype_bytes: int,
+    vblock_size: int,
+    batch_size: int,
+    device_id: int,
+) -> int:
+    """Choose the physical block size so that a batch of virtual blocks takes almost half of the available GPU memory.
+
+    The other half accommodates the permuted copy. For small instances the permutation itself is
+    what dominates the memory usage, in which case the batch takes less than half.
+    """
+    max_instances = _get_max_instances_on_gpu(instance_size * dtype_bytes, device_id)
+    pblock_size = max_instances // (vblock_size * batch_size)
+    assert pblock_size >= MIN_PBLOCK_SIZE, (
+        f"Cannot fit {batch_size} virtual blocks of {vblock_size} physical blocks "
+        f"of at least {MIN_PBLOCK_SIZE} instances in GPU memory ({max_instances=})"
+    )
+
+    # If the whole dataset fits in one virtual block, don't make it larger than needed
+    return max(MIN_PBLOCK_SIZE, min(pblock_size, math.ceil(deck_size / vblock_size)))
 
 
 def _choose_batch_size(
-    device_id: int,
+    deck_size: int,
     instance_size: int,
     dtype_bytes: int,
-    virtual_block_size: int,
-    physical_block_size: int,
+    vblock_size: int,
+    pblock_size: int,
+    device_id: int,
 ) -> int:
-    """Choose batch size as the number of virtual blocks that fit in 80% of currently free GPU memory."""
+    """Choose how many virtual blocks to load at a time, as many as useful within the available GPU memory."""
+    _, n_vblocks = get_block_counts(deck_size, pblock_size, vblock_size)
+    instance_bytes = instance_size * dtype_bytes
+    max_instances = min(
+        _get_max_instances_on_gpu(instance_bytes, device_id),
+        MEMMAP_MAX_AUTO_BATCH_BYTES // instance_bytes,
+    )
+    return max(1, min(n_vblocks, max_instances // (vblock_size * pblock_size)))
+
+
+def _choose_offsets(deck_size: int, pblock_size: int, max_offsets: int = 16) -> list[int]:
+    """Choose offsets evenly spread across the physical block, so that block boundaries move substantially.
+
+    Unlike in the CUDA kernel, there are no memory alignment constraints here.
+    """
+    limit = min(deck_size, pblock_size)
+    n_offsets = min(max_offsets, limit)
+    return [i * limit // n_offsets for i in range(n_offsets)]
+
+
+def _get_max_instances_on_gpu(instance_bytes: int, device_id: int) -> int:
+    """Get how many instances can be loaded and permuted at a time within the available GPU memory."""
+    peak_bytes_per_instance = instance_bytes + max(
+        RANDPERM_PEAK_BYTES,  # While generating the permutation
+        RANDPERM_INDEX_BYTES + instance_bytes,  # While applying the permutation
+    )
+    return int(_get_available_gpu_bytes(device_id) * MEMMAP_GPU_MEM_FRACTION) // peak_bytes_per_instance
+
+
+def _get_available_gpu_bytes(device_id: int) -> int:
+    """Free GPU memory, including what PyTorch holds in cache but isn't using."""
     free_bytes, _ = torch.cuda.mem_get_info(device_id)
-    bytes_per_vblock = virtual_block_size * physical_block_size * instance_size * dtype_bytes
-    return max(1, int(free_bytes * 0.8) // bytes_per_vblock)
+    return free_bytes + torch.cuda.memory_reserved(device_id) - torch.cuda.memory_allocated(device_id)
