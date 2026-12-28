@@ -27,6 +27,16 @@ povs.shuffle(
 uv add pov-shuffle
 ```
 
+### Matching the PyTorch Version
+The CUDA extension must be built against the same PyTorch version it runs with. Since UV builds packages in an isolated
+environment, it may pick a newer version there than the one in your project, causing errors such as `X must be a CUDA tensor`.
+To prevent that, add this to your project:
+```toml
+# pyproject.toml
+[tool.uv.extra-build-dependencies]
+pov-shuffle = [{ requirement = "torch", match-runtime = true }]
+```
+
 ### Build Customization
 Because of optimizations within the CUDA extension, the possible combinations of certain parameters need to be known at build-time.
 
