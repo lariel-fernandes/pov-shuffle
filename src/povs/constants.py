@@ -24,6 +24,21 @@ MIN_MEM_ALIGNMENT_BITS = 16
 # Maximum copy vectorization to SM shared memory occurs when offset bits is a multiple of this number
 MAX_MEM_ALIGNMENT_BITS = 128
 
+# Fraction of the available GPU memory that the memmap implementation plans to use at its peak.
+# The remainder is a safety margin for allocator overhead and for other processes using the GPU.
+MEMMAP_GPU_MEM_FRACTION = 0.9
+
+# Minimum size of that safety margin, as PyTorch reserves GPU memory in segments of up to 20 MiB for small allocations
+MEMMAP_MIN_GPU_MEM_MARGIN_BYTES = 32 * 2**20
+
+# Batches larger than this are not chosen automatically, as they bring no speedup and also take as much RAM.
+# It doesn't limit the size of a single virtual block, which is loaded directly from the memmap to the GPU.
+MEMMAP_MAX_AUTO_BATCH_BYTES = 2**28
+
+# GPU memory taken by `torch.randperm`, in bytes per permuted item
+RANDPERM_INDEX_BYTES = 8  # Resulting int64 index
+RANDPERM_PEAK_BYTES = 49  # Peak while generating it, including the result (measured with torch 2.12)
+
 MIN_CUDA_ARCH = (7, 5)
 MAX_BLOCK_SIZE = 1024
 MIN_BLOCk_SIZE = 32  # 1 warp

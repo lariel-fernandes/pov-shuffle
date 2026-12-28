@@ -1,20 +1,4 @@
 
-## Tasks
-ux:
-- [ ] add a type for dataset specs and accept it in the options optim function, so users can optim options without actually allocating a dataset
-- [ ] consider making dtypes an enum in setup.py, with translation to C types and at constants
-- [ ] add flag to restrict optim to supported params only
-- [ ] expose a checker for supported params using build params, taking into account custom template instancing and cartesian flag
-
-testing:
-- [ ] consider using xorshift32 in numpy workers to have reproducibility of the CUDA implementation (might also need to switch the host-side rng engine)
-
-evaluation:
-- [ ] experiment: compare the resulting TVD and other biases against a standard local block shuffle
-
-features:
-- [ ] "large" povs accepting memmap file as input and shuffling in place in batches of virtual blocks
-
 ## Project Structure
 
 ```
@@ -27,6 +11,7 @@ features:
 │   ├── povs
 │   │   ├── __init__.py      # Public re-exports and user-facing API
 │   │   ├── numpy.py         # NumPy interface
+│   │   ├── memmap.py        # NumPy memmap interface (batches shuffled on GPU with PyTorch, no CUDA extension)
 │   │   ├── torch.py         # PyTorch interface
 │   │   ├── utils.py         # Generic stateless utilities, math, etc
 │   │   ├── common.py        # Shared use-case-aware logic and utilities

@@ -1,68 +1,85 @@
 import matplotlib.figure
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 
+# Fixed style per variant, so that each one looks the same regardless of which others are in the plot
+_VARIANT_STYLES = {
+    "povs_cuda": ("povs.torch.shuffle (CUDA)", "#257de0", "o"),
+    "povs_memmap": ("povs.memmap.shuffle (CUDA)", "#f47230", "s"),
+    "numpy": ("np.shuffle (CPU)", "#00b894", "^"),
+    "torch_cpu": ("torch.randperm (CPU)", "#f2a600", "D"),
+    "torch_cuda": ("torch.randperm (CUDA)", "#ee7fac", "v"),
+}
+
 
 def plot_time_per_deck_size(
-    deck_sizes: list[int],
-    pov_means_ms: list[float | None],
-    pov_stds_ms: list[float | None],
-    baseline_means_ms: list[float | None],
-    baseline_stds_ms: list[float | None],
+    timings: pd.DataFrame,
+    subtitle: str,
+    instance_bytes: int,
+    memory_limits_bytes: dict[str, int],
 ) -> matplotlib.figure.Figure:
-    """Plot shuffle time vs deck size for POV Shuffle and Fisher-Yates CUDA baseline.
+    """Plot shuffle time vs deck size for each shuffle variant, on logarithmic scales.
 
-    :param deck_sizes: Deck sizes along the x-axis.
-    :param pov_means_ms: Mean POV Shuffle time per deck size in ms; None entries are omitted.
-    :param pov_stds_ms: Standard deviation of POV Shuffle time per deck size.
-    :param baseline_means_ms: Mean Fisher-Yates (CUDA) time per deck size in ms; None entries are omitted.
-    :param baseline_stds_ms: Standard deviation of baseline time per deck size.
+    :param timings: One row per deck size and variant, as in `TimePerDeckSizeReport`. Rows without a time are omitted.
+    :param subtitle: Plot subtitle.
+    :param instance_bytes: Bytes per instance, for the secondary x-axis with the dataset size.
+    :param memory_limits_bytes: Memory capacities to mark along the x-axis, keyed by label.
+                                Capacities outside the range of benchmarked dataset sizes are omitted.
     :returns: Matplotlib figure.
     """
-    pov_valid = [(s, m, st) for s, m, st in zip(deck_sizes, pov_means_ms, pov_stds_ms) if m is not None]
-    baseline_valid = [(s, m, st) for s, m, st in zip(deck_sizes, baseline_means_ms, baseline_stds_ms) if m is not None]
+    ink, ink_secondary, gridline = "#191919", "#666666", "#e7e7e7"
+    fig, ax = plt.subplots(figsize=(9, 6), dpi=150)
 
-    pov_sizes = [s for s, _, _ in pov_valid]
-    pov_means = np.array([m for _, m, _ in pov_valid])
-    pov_stds = np.array([st for _, _, st in pov_valid])
-
-    baseline_sizes = [s for s, _, _ in baseline_valid]
-    baseline_means = np.array([m for _, m, _ in baseline_valid])
-    baseline_stds = np.array([st for _, _, st in baseline_valid])
-
-    pov_mean_by_size = {s: m for s, m, _ in pov_valid}
-    baseline_mean_by_size = {s: m for s, m, _ in baseline_valid}
-    speedup_sizes = sorted(set(pov_mean_by_size) & set(baseline_mean_by_size))
-    speedups = [baseline_mean_by_size[s] / pov_mean_by_size[s] for s in speedup_sizes]
-
-    fig, ax = plt.subplots()
-
-    if len(pov_sizes) > 0:
-        ax.plot(pov_sizes, pov_means, marker="o", color="C0", label="POV")
-        ax.fill_between(pov_sizes, pov_means - pov_stds, pov_means + pov_stds, color="C0", alpha=0.2)
-    if len(baseline_sizes) > 0:
-        ax.plot(baseline_sizes, baseline_means, marker="o", color="C1", label="Baseline")
-        ax.fill_between(
-            baseline_sizes, baseline_means - baseline_stds, baseline_means + baseline_stds, color="C1", alpha=0.2
+    for variant, (label, color, marker) in _VARIANT_STYLES.items():
+        rows = timings[(timings["variant"] == variant) & timings["mean_ms"].notna()].sort_values("deck_size")
+        if rows.empty:
+            continue
+        sizes, means, stds = (rows[col].to_numpy(dtype=float) for col in ("deck_size", "mean_ms", "std_ms"))
+        ax.plot(
+            sizes, means, marker=marker, markersize=8, markeredgecolor="white", linewidth=2, color=color, label=label
         )
+        # A std larger than the mean can't be represented on a log scale
+        ax.fill_between(sizes, np.maximum(means - stds, means * 0.1), means + stds, color=color, alpha=0.2, linewidth=0)
 
     ax.set_xscale("log", base=10)
-    ax.set_xlabel("Deck Size")
-    ax.set_ylabel("Time (ms)")
-    fig.suptitle("Time per Deck Size")
-    ax.set_title("Close-to-uniform | Zero-copy", fontsize=9)
-    ax.legend(loc="upper left")
-    ax.grid(True)
+    ax.set_yscale("log", base=10)
 
-    ax2 = ax.twinx()
-    if len(speedup_sizes) > 0:
-        ax2.plot(speedup_sizes, speedups, marker="s", linestyle="--", color="C2", label="Speedup (baseline / POV)")
-    ax2.axhline(y=1.0, color="gray", linestyle=":", linewidth=0.8)
-    ax2.set_ylabel("Speedup (×)")
-    ax2.legend(loc="upper right")
+    min_size, max_size = timings["deck_size"].min(), timings["deck_size"].max()
+    ax.set_xlim(min_size / 1.5, max_size * 1.5)
+    for label, limit_bytes in memory_limits_bytes.items():
+        if min_size <= (limit_size := limit_bytes / instance_bytes) <= max_size * 1.5:
+            ax.axvline(limit_size, color=ink_secondary, linestyle="--", linewidth=1, zorder=1)
+            ax.annotate(
+                f"{label} ({limit_bytes / 2**30:.2g} GiB)",
+                xy=(limit_size, 0.02),
+                xycoords=("data", "axes fraction"),
+                xytext=(-4, 0),
+                textcoords="offset points",
+                rotation=90,
+                ha="right",
+                va="bottom",
+                fontsize=8,
+                color=ink_secondary,
+            )
 
+    ax.set_xlabel("Deck Size (instances)", color=ink)
+    ax.set_ylabel("Time (ms)", color=ink)
+    ax_top = ax.secondary_xaxis(
+        "top", functions=(lambda x: x * instance_bytes / 2**30, lambda x: x * 2**30 / instance_bytes)
+    )
+    ax_top.set_xlabel("Dataset Size (GiB)", color=ink_secondary)
+    for axis in (ax, ax_top):
+        axis.tick_params(colors=ink_secondary, which="both")
+    ax.spines["right"].set_visible(False)
+    ax.grid(True, color=gridline, linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.legend(loc="upper left", frameon=False)
+
+    fig.suptitle("Shuffle Time per Deck Size", color=ink)
+    ax.set_title(subtitle, fontsize=9, color=ink_secondary)
     fig.tight_layout()
     return fig
 

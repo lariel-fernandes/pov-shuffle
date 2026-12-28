@@ -1,0 +1,359 @@
+params:
+  seed: 42
+  deck_sizes:
+  - 10000
+  - 100000
+  - 1000000
+  - 5000000
+  - 10000000
+  - 20000000
+  - 40000000
+  variants:
+  - numpy
+  - torch_cpu
+  - torch_cuda
+  - povs_cuda
+  - povs_memmap
+  iterations: 4
+  instance_size: 128
+  num_runs: 5
+  num_warmup_runs: 1
+  time_budget_s: 60
+  povs_options_per_deck_size:
+    10000:
+      virtual_block_size: 2
+      physical_block_size: 16
+      offsets:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      gpu_thread_block_size: 32
+      memmap_batch_size: null
+      memmap_cuda_device_id: null
+    100000:
+      virtual_block_size: 2
+      physical_block_size: 16
+      offsets:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      gpu_thread_block_size: 32
+      memmap_batch_size: null
+      memmap_cuda_device_id: null
+    1000000:
+      virtual_block_size: 2
+      physical_block_size: 16
+      offsets:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      gpu_thread_block_size: 32
+      memmap_batch_size: null
+      memmap_cuda_device_id: null
+    5000000:
+      virtual_block_size: 2
+      physical_block_size: 16
+      offsets:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      gpu_thread_block_size: 32
+      memmap_batch_size: null
+      memmap_cuda_device_id: null
+    10000000:
+      virtual_block_size: 2
+      physical_block_size: 16
+      offsets:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      gpu_thread_block_size: 32
+      memmap_batch_size: null
+      memmap_cuda_device_id: null
+    20000000:
+      virtual_block_size: 2
+      physical_block_size: 16
+      offsets:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      gpu_thread_block_size: 32
+      memmap_batch_size: null
+      memmap_cuda_device_id: null
+  default_options: null
+  memmap_options: null
+  memmap_dir: ./data/.memmap
+  host_memory_limit: 8589934592
+  cuda_memory_limit: null
+  dtype: float16
+  tolerate_errors: true
+  cuda_device_id: 0
+memmap_options_per_deck_size:
+  10000:
+    virtual_block_size: 2
+    physical_block_size: 5000
+    offsets:
+    - 0
+    - 312
+    - 625
+    - 937
+    - 1250
+    - 1562
+    - 1875
+    - 2187
+    - 2500
+    - 2812
+    - 3125
+    - 3437
+    - 3750
+    - 4062
+    - 4375
+    - 4687
+    gpu_thread_block_size: null
+    memmap_batch_size: 1
+    memmap_cuda_device_id: 0
+  100000:
+    virtual_block_size: 2
+    physical_block_size: 50000
+    offsets:
+    - 0
+    - 3125
+    - 6250
+    - 9375
+    - 12500
+    - 15625
+    - 18750
+    - 21875
+    - 25000
+    - 28125
+    - 31250
+    - 34375
+    - 37500
+    - 40625
+    - 43750
+    - 46875
+    gpu_thread_block_size: null
+    memmap_batch_size: 1
+    memmap_cuda_device_id: 0
+  1000000:
+    virtual_block_size: 2
+    physical_block_size: 500000
+    offsets:
+    - 0
+    - 31250
+    - 62500
+    - 93750
+    - 125000
+    - 156250
+    - 187500
+    - 218750
+    - 250000
+    - 281250
+    - 312500
+    - 343750
+    - 375000
+    - 406250
+    - 437500
+    - 468750
+    gpu_thread_block_size: null
+    memmap_batch_size: 1
+    memmap_cuda_device_id: 0
+  5000000:
+    virtual_block_size: 2
+    physical_block_size: 2500000
+    offsets:
+    - 0
+    - 156250
+    - 312500
+    - 468750
+    - 625000
+    - 781250
+    - 937500
+    - 1093750
+    - 1250000
+    - 1406250
+    - 1562500
+    - 1718750
+    - 1875000
+    - 2031250
+    - 2187500
+    - 2343750
+    gpu_thread_block_size: null
+    memmap_batch_size: 1
+    memmap_cuda_device_id: 0
+  10000000:
+    virtual_block_size: 2
+    physical_block_size: 5000000
+    offsets:
+    - 0
+    - 312500
+    - 625000
+    - 937500
+    - 1250000
+    - 1562500
+    - 1875000
+    - 2187500
+    - 2500000
+    - 2812500
+    - 3125000
+    - 3437500
+    - 3750000
+    - 4062500
+    - 4375000
+    - 4687500
+    gpu_thread_block_size: null
+    memmap_batch_size: 1
+    memmap_cuda_device_id: 0
+  20000000:
+    virtual_block_size: 2
+    physical_block_size: 5061200
+    offsets:
+    - 0
+    - 316325
+    - 632650
+    - 948975
+    - 1265300
+    - 1581625
+    - 1897950
+    - 2214275
+    - 2530600
+    - 2846925
+    - 3163250
+    - 3479575
+    - 3795900
+    - 4112225
+    - 4428550
+    - 4744875
+    gpu_thread_block_size: null
+    memmap_batch_size: 1
+    memmap_cuda_device_id: 0
+  40000000:
+    virtual_block_size: 2
+    physical_block_size: 5061200
+    offsets:
+    - 0
+    - 316325
+    - 632650
+    - 948975
+    - 1265300
+    - 1581625
+    - 1897950
+    - 2214275
+    - 2530600
+    - 2846925
+    - 3163250
+    - 3479575
+    - 3795900
+    - 4112225
+    - 4428550
+    - 4744875
+    gpu_thread_block_size: null
+    memmap_batch_size: 1
+    memmap_cuda_device_id: 0
+errors:
+  numpy:
+    40000000: 'MemoryError: Not attempted: needs 9.54 GiB of RAM, over the limit of 8.00 GiB
+
+      '
+  torch_cpu:
+    20000000: 'MemoryError: Not attempted: needs 9.69 GiB of RAM, over the limit of 8.00 GiB
+
+      '
+    40000000: 'MemoryError: Not attempted: needs 19.37 GiB of RAM, over the limit of 8.00 GiB
+
+      '
+  torch_cuda:
+    20000000: 'MemoryError: Not attempted: needs 9.69 GiB of GPU memory, over the limit of 5.62 GiB
+
+      '
+    40000000: 'MemoryError: Not attempted: needs 19.37 GiB of GPU memory, over the limit of 5.62 GiB
+
+      '
+  povs_cuda:
+    40000000: 'MemoryError: Not attempted: needs 9.54 GiB of GPU memory, over the limit of 5.62 GiB
+
+      '
+cuda_device_name: NVIDIA GeForce RTX 2060
+cuda_compute_capability: 7.5
+cuda_memory_gib: 5.61737060546875
+host_memory_gib: 15.441524505615234
+cuda_memory_limit_gib: 5.61737060546875
+host_memory_limit_gib: 8.0

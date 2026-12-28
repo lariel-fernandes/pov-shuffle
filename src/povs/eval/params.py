@@ -18,7 +18,7 @@ class BreakingPointParams(NamedTuple):
     - `default_ngram_tolerance`: Fallback threshold for n-gram degrees absent from ``ngram_tolerances``.
     - `max_iterations_per_deck_size`: Hard iteration cap per deck size, keyed by deck size.
     - `default_max_iterations`: Fallback cap for deck sizes absent from ``max_iterations_per_deck_size``.
-    - `povs_options_per_deck_size`: POV Shuffle options per deck size; replaced with optimized ``FullOptions``
+    - `povs_options_per_deck_size`: POV Shuffle options per deck size; replaced with optimized options
       in the report.
     - `default_options`: Default POV Shuffle options for deck sizes without specific options.
     - `dtype`: Torch dtype name for the deck tensor (e.g. ``"int32"``, ``"int64"``).
@@ -50,11 +50,20 @@ class TimePerDeckSizeParams(NamedTuple):
 
     - `seed`: RNG seed for reproducibility.
     - `deck_sizes`: Deck sizes to benchmark, in ascending order.
-    - `iterations`: Number of POV Shuffle iterations per timed call.
-    - `instance_size`: Feature dimension of each deck element; tensor shape is `(deck_size, instance_size)`.
-    - `num_runs`: Number of timed runs per deck size (for averaging).
+    - `variants`: Shuffle implementations to benchmark, as keys of ``povs.eval.exercises.SHUFFLE_VARIANTS``.
+    - `iterations`: Number of POV Shuffle iterations per timed call; always 1 for memmaps that fit in one virtual block.
+    - `instance_size`: Feature dimension of each deck element; dataset shape is `(deck_size, instance_size)`.
+    - `num_runs`: Maximum number of timed runs per deck size and variant (for averaging).
     - `num_warmup_runs`: Number of warm-up calls before timing begins (not measured).
-    - `povs_options_per_deck_size`: POV Shuffle options to use for each deck size, keyed by deck size.
+    - `time_budget_s`: Time after which a variant isn't repeated any more for the same deck size.
+      If the warm-up alone takes longer, it becomes the only measurement. ``None`` for no limit.
+    - `povs_options_per_deck_size`: POV Shuffle options for tensors on CUDA, keyed by deck size.
+    - `default_options`: POV Shuffle options for tensors on CUDA, for deck sizes without specific options.
+    - `memmap_options`: POV Shuffle options for memmaps.
+    - `memmap_dir`: Directory for temporary memmap files; must be on a disk.
+    - `host_memory_limit`: Simulated RAM capacity, as a ratio of the actual one if up to 1, otherwise in bytes.
+      Variants that need more, or more than what is currently free, are not attempted. Doesn't restrict the page cache used by memmaps. ``None`` for no limit.
+    - `cuda_memory_limit`: Same as `host_memory_limit`, for GPU memory; also determines the batch sizes for memmaps.
     - `tolerate_errors`: If ``True``, errors during timing are recorded and the experiment continues.
       If ``False``, the first error is re-raised immediately.
     - `cuda_device_id`: Integer ID of the CUDA device on which tensors are allocated and benchmarked.
@@ -62,12 +71,18 @@ class TimePerDeckSizeParams(NamedTuple):
 
     seed: int
     deck_sizes: list[int]
+    variants: list[str]
     iterations: int
     instance_size: int
     num_runs: int
     num_warmup_runs: int
+    time_budget_s: float | None
     povs_options_per_deck_size: dict[int, Options | None]
     default_options: Options | None
+    memmap_options: Options | None
+    memmap_dir: str
+    host_memory_limit: float | None
+    cuda_memory_limit: float | None
     dtype: str
     tolerate_errors: bool
     cuda_device_id: int = 0

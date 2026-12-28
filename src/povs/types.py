@@ -23,6 +23,13 @@ class Options(NamedTuple):
 
     Params for the torch+cuda implementation:
     :param gpu_thread_block_size: GPU thread-block size (only used in CUDA implementation).
+
+    Params for the memmap implementation:
+    :param memmap_cuda_device_id: CUDA device where virtual blocks are loaded and shuffled.
+    :param memmap_batch_size: Number of virtual blocks loaded to the GPU at a time. If not specified, it's chosen from
+                              the available GPU memory. The memory usage is about twice the size of a batch, so it can
+                              be reduced with a smaller batch size and/or a smaller `physical_block_size`.
+                              If only the batch size is specified, physical blocks are sized to fill the GPU memory.
     """
 
     virtual_block_size: int | None = None
@@ -30,3 +37,6 @@ class Options(NamedTuple):
     offsets: list[int] | None = None
 
     gpu_thread_block_size: int | None = None
+
+    memmap_batch_size: int | None = None
+    memmap_cuda_device_id: int | None = None

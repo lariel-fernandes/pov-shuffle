@@ -8,12 +8,12 @@ on:
 
 env:
   CUDA_KEYRING_VERSION: 1.1-1
-  CUDA_TOOLKIT_VERSION: 13-0
+  CUDA_TOOLKIT_VERSION: 13-5
   CUDA_APT_CACHE: /home/runner/apt-cuda-cache
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04  # Must match the CUDA APT repo below
 
     steps:
       - name: Checkout
@@ -33,7 +33,7 @@ jobs:
       - name: Install CUDA toolkit
         run: |
           mkdir -p ${CUDA_APT_CACHE}
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_${CUDA_KEYRING_VERSION}_all.deb
+          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_${CUDA_KEYRING_VERSION}_all.deb
           sudo dpkg -i cuda-keyring_${CUDA_KEYRING_VERSION}_all.deb
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives=${CUDA_APT_CACHE} install -y cuda-toolkit-${CUDA_TOOLKIT_VERSION}
