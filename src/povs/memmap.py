@@ -15,6 +15,7 @@ from .common import (
 from .constants import (
     MEMMAP_GPU_MEM_FRACTION,
     MEMMAP_MAX_AUTO_BATCH_BYTES,
+    MEMMAP_MIN_GPU_MEM_MARGIN_BYTES,
     MIN_PBLOCK_SIZE,
     MIN_VBLOCK_SIZE,
     RANDPERM_INDEX_BYTES,
@@ -283,10 +284,20 @@ def _get_max_instances_on_gpu(instance_bytes: int, device_id: int) -> int:
         RANDPERM_PEAK_BYTES,  # While generating the permutation
         RANDPERM_INDEX_BYTES + instance_bytes,  # While applying the permutation
     )
-    return int(_get_available_gpu_bytes(device_id) * MEMMAP_GPU_MEM_FRACTION) // peak_bytes_per_instance
+    available_bytes = _get_available_gpu_bytes(device_id)
+    usable_bytes = min(
+        int(available_bytes * MEMMAP_GPU_MEM_FRACTION),
+        available_bytes - MEMMAP_MIN_GPU_MEM_MARGIN_BYTES,
+    )
+    return max(0, usable_bytes) // peak_bytes_per_instance
 
 
 def _get_available_gpu_bytes(device_id: int) -> int:
-    """Free GPU memory, including what PyTorch holds in cache but isn't using."""
-    free_bytes, _ = torch.cuda.mem_get_info(device_id)
-    return free_bytes + torch.cuda.memory_reserved(device_id) - torch.cuda.memory_allocated(device_id)
+    """GPU memory that PyTorch can still allocate.
+
+    Includes what it holds in cache but isn't using, and respects `torch.cuda.set_per_process_memory_fraction`.
+    """
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device_id)
+    allocated_bytes = torch.cuda.memory_allocated(device_id)
+    cap_bytes = int(total_bytes * torch.cuda.get_per_process_memory_fraction(device_id))
+    return min(free_bytes + torch.cuda.memory_reserved(device_id), cap_bytes) - allocated_bytes

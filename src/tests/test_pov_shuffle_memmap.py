@@ -233,3 +233,29 @@ def test_memmap_without_cuda(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(AssertionError, match="requires a CUDA device"):
         povs.shuffle(_make_memmap(32, (8,), tmp_path / "deck.memmap"))
+
+
+@pytest.mark.parametrize("cap_mib", [64, 128, 200])
+@pytest.mark.parametrize("instance_size", [1, 128])
+def test_pov_shuffle_memmap_respects_gpu_memory_cap(cap_mib: int, instance_size: int, tmp_path: Path) -> None:
+    """Default options must fit the memory cap set for the process, for a dataset larger than it."""
+    cap = cap_mib * 2**20
+    mm = np.memmap(
+        tmp_path / "deck.memmap",
+        dtype=np.int32,
+        mode="w+",
+        shape=(int(1.3 * cap) // (4 * instance_size), instance_size),
+    )
+    mm[:] = np.arange(len(mm))[:, None]
+
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    torch.cuda.set_per_process_memory_fraction(cap / torch.cuda.get_device_properties(0).total_memory)
+    try:
+        shuffle(mm, iterations=2, options=None, seed=42)
+    finally:
+        torch.cuda.set_per_process_memory_fraction(1.0)
+
+    assert torch.cuda.max_memory_reserved() <= cap
+    assert np.array_equal(np.sort(mm[:, 0]), np.arange(len(mm)))
+    assert (mm == mm[:, :1]).all()

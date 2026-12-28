@@ -1,5 +1,12 @@
+import gc
 import json
 import logging
+import mmap
+import os
+import shutil
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -8,107 +15,296 @@ import torch
 from tqdm import tqdm
 
 from povs import optim_options_for_dataset, shuffle
-from povs.types import FullOptions, Options
+from povs.common import get_block_counts
+from povs.constants import RANDPERM_INDEX_BYTES, RANDPERM_PEAK_BYTES
+from povs.types import Options
 
 from .lstm import LSTMSettings, lstm_predictability
 from .metrics import get_ngram_tvd, get_ngram_tvd_event_space, get_pos_tvd_event_space, get_sample_deficit, get_tvd
 from .types import NgramSpec
-from .utils import time_cpu_op, time_cuda_op
+from .utils import (
+    get_available_host_bytes,
+    get_total_host_bytes,
+    resolve_memory_limit,
+    time_cpu_op,
+    time_cuda_op,
+)
 
 _logger = logging.getLogger(__name__)
 
+# RAM to always leave free for other processes
+_HOST_MEMORY_RESERVE_BYTES = 2**30
 
-class ShuffleTimePerDeckSizeResult(NamedTuple):
-    pov_times_ms: list[list[float] | None]  # outer: per deck_size, inner: per run, None if error
-    baseline_times_ms: list[list[float] | None]  # outer: per deck_size, inner: per run, None if error
-    option_sets: list[FullOptions | None]  # one per deck_size
-    pov_errors: list[Exception | None]  # one per deck_size
-    baseline_errors: list[Exception | None]  # one per deck_size
+
+class ShuffleTiming(NamedTuple):
+    deck_size: int
+    variant: str
+    times_ms: list[float] | None  # one per timed run, None if error
+    iterations: int | None = None  # POV Shuffle iterations, None for baselines
+    options: Options | None = None  # options after inference for dataset, None for baselines
+    error: Exception | None = None
 
 
 def shuffle_time_per_deck_size(
     deck_sizes: list[int],
+    variants: list[str],
     iterations: int,
     instance_size: int,
     num_runs: int,
     num_warmup_runs: int,
+    time_budget_s: float | None,
     povs_options_per_deck_size: dict[int, Options | None],
     default_options: Options | None,
+    memmap_options: Options | None,
+    memmap_dir: Path,
+    host_memory_limit: float | None,
+    cuda_memory_limit: float | None,
     dtype: torch.dtype,
     seed: int,
     tolerate_errors: bool,
     cuda_device_id: int = 0,
-) -> ShuffleTimePerDeckSizeResult:
-    """Measure POV Shuffle time and Fisher-Yates CUDA baseline time across deck sizes.
+) -> list[ShuffleTiming]:
+    """Measure the time of different shuffle implementations across deck sizes.
 
     :param deck_sizes: Deck sizes to benchmark.
-    :param iterations: Number of POV Shuffle iterations per timed call.
-    :param instance_size: Feature dimension; each CUDA tensor has shape (deck_size, instance_size).
-    :param num_runs: Number of timed runs per deck size.
+    :param variants: Implementations to benchmark, as keys of `SHUFFLE_VARIANTS`.
+    :param iterations: Number of POV Shuffle iterations per timed call. When a memmap fits in a single virtual block,
+        only 1 iteration is done, as that is already a uniform shuffle.
+    :param instance_size: Feature dimension; each dataset has shape (deck_size, instance_size).
+    :param num_runs: Number of timed runs per deck size and variant.
     :param num_warmup_runs: Number of warm-up calls before measurement.
-    :param povs_options_per_deck_size: POV Shuffle options to use for each deck size.
-    :param default_options: Default POV Shuffle options for deck sizes without specific options.
+    :param time_budget_s: Time after which a variant isn't repeated any more for the same deck size (see `_time_op`).
+    :param povs_options_per_deck_size: POV Shuffle options to use for each deck size, for tensors on CUDA.
+    :param default_options: Default POV Shuffle options for deck sizes without specific options, for tensors on CUDA.
+    :param memmap_options: POV Shuffle options for memmaps.
+    :param memmap_dir: Directory for temporary memmap files. Must be on a disk, not on RAM (e.g. tmpfs).
+    :param host_memory_limit: Simulated RAM capacity, as a ratio of the actual one if up to 1, otherwise in bytes.
+        Variants that would need more than that are not run, with a `MemoryError` being recorded. The same happens if
+        they fit the limit but not the RAM that is currently free, as trying it could get other processes killed.
+        It doesn't restrict the page cache, so memmaps larger than the limit may still be partially cached in RAM.
+    :param cuda_memory_limit: Same as `host_memory_limit`, for GPU memory. It's also enforced on PyTorch allocations,
+        and POV Shuffle sizes the batches of a memmap according to it.
     :param dtype: Numeric data type.
-    :param seed: Base seed; each deck size gets an independent derived seed.
+    :param seed: Random seed.
     :param tolerate_errors: If False, re-raise the first error immediately; if True, record it and continue.
     :param cuda_device_id: Integer ID of the CUDA device on which to allocate and time operations.
     """
-    pov_times = []
-    baseline_times = []
-    option_sets = []
-    pov_errors: list[Exception | None] = []
-    baseline_errors: list[Exception | None] = []
+    host_limit_bytes = resolve_memory_limit(host_memory_limit, get_total_host_bytes())
+    cuda_total_bytes = torch.cuda.get_device_properties(cuda_device_id).total_memory
+    cuda_limit_bytes = resolve_memory_limit(cuda_memory_limit, cuda_total_bytes)
 
-    for i, deck_size in enumerate(tqdm(deck_sizes, desc="Deck sizes")):
-        data = torch.zeros(deck_size, instance_size, dtype=dtype, device=f"cuda:{cuda_device_id}")
-        pov_error: Exception | None = None
-        baseline_error: Exception | None = None
-        pov_run_times: list[float] | None = None
-        baseline_run_times: list[float] | None = None
-        cur_options: FullOptions | None = None
+    previous_cuda_cap = torch.cuda.get_per_process_memory_fraction(cuda_device_id)
+    torch.cuda.set_per_process_memory_fraction(cuda_limit_bytes / cuda_total_bytes, cuda_device_id)
+    try:
+        return [
+            _time_shuffle(
+                variant,
+                _ShuffleCase(
+                    shape=(deck_size, instance_size),
+                    dtype=dtype,
+                    iterations=iterations,
+                    seed=seed,
+                    device=torch.device("cuda", cuda_device_id),
+                    cuda_options=povs_options_per_deck_size.get(deck_size) or default_options,
+                    memmap_options=memmap_options,
+                    memmap_dir=memmap_dir,
+                    host_limit_bytes=host_limit_bytes,
+                    cuda_limit_bytes=cuda_limit_bytes,
+                ),
+                num_runs=num_runs,
+                num_warmup_runs=num_warmup_runs,
+                time_budget_s=time_budget_s,
+                tolerate_errors=tolerate_errors,
+            )
+            for deck_size in tqdm(deck_sizes, desc="Deck sizes")
+            for variant in tqdm(variants, desc=f"Variants (deck size {deck_size})", leave=False)
+        ]
+    finally:
+        torch.cuda.set_per_process_memory_fraction(previous_cuda_cap, cuda_device_id)
 
-        try:
-            cur_options = optim_options_for_dataset(data, povs_options_per_deck_size.get(deck_size) or default_options)
-            pov_run_times = time_cuda_op(
-                lambda: shuffle(data, iterations=iterations, options=cur_options, seed=seed),
+
+def _time_shuffle(
+    variant: str,
+    case: "_ShuffleCase",
+    num_runs: int,
+    num_warmup_runs: int,
+    time_budget_s: float | None,
+    tolerate_errors: bool,
+) -> ShuffleTiming:
+    times_ms: list[float] | None = None
+    iterations: int | None = None
+    options: Options | None = None
+    error: Exception | None = None
+
+    try:
+        with SHUFFLE_VARIANTS[variant](case) as prepared:
+            options = prepared.options
+            iterations = prepared.iterations
+            times_ms = prepared.timer(
+                prepared.op,
                 num_warmup=num_warmup_runs,
                 num_runs=num_runs,
+                time_budget_s=time_budget_s,
+                setup=prepared.setup,
             )
-        except Exception as e:
-            if not tolerate_errors:
-                raise
-            pov_error = e
+    except Exception as e:
+        if not tolerate_errors:
+            raise
+        # Drop the traceback, as its frames would keep the dataset allocated
+        error = e.with_traceback(None)
+        error.__context__ = None
 
-        try:
-            baseline_rng = np.random.default_rng(seed + i + len(deck_sizes))
-            baseline_data = torch.zeros(deck_size, instance_size, dtype=dtype).numpy()
-            baseline_run_times = time_cpu_op(
-                lambda: baseline_rng.shuffle(baseline_data),
-                num_warmup=num_warmup_runs,
-                num_runs=num_runs,
-            )
-        except Exception as e:
-            if not tolerate_errors:
-                raise
-            baseline_error = e
+    prepared = None  # Release the dataset before measuring the next variant
+    gc.collect()
+    torch.cuda.empty_cache()
 
-        option_sets.append(cur_options)
-        pov_times.append(pov_run_times)
-        baseline_times.append(baseline_run_times)
-        pov_errors.append(pov_error)
-        baseline_errors.append(baseline_error)
+    _logger.info("deck=%d %s: %s", case.shape[0], variant, times_ms or repr(error))
+    return ShuffleTiming(case.shape[0], variant, times_ms, iterations, options, error)
 
-    return ShuffleTimePerDeckSizeResult(
-        pov_times_ms=pov_times,
-        baseline_times_ms=baseline_times,
-        option_sets=option_sets,
-        pov_errors=pov_errors,
-        baseline_errors=baseline_errors,
+
+class _ShuffleCase(NamedTuple):
+    shape: tuple[int, int]
+    dtype: torch.dtype
+    iterations: int
+    seed: int
+    device: torch.device
+    cuda_options: Options | None
+    memmap_options: Options | None
+    memmap_dir: Path
+    host_limit_bytes: int
+    cuda_limit_bytes: int
+
+    @property
+    def num_bytes(self) -> int:
+        return self.shape[0] * self.shape[1] * self.dtype.itemsize
+
+
+class _PreparedShuffle(NamedTuple):
+    op: Callable[[], None]
+    timer: Callable[..., list[float]]
+    options: Options | None = None
+    iterations: int | None = None
+    setup: Callable[[], None] | None = None
+
+
+@contextmanager
+def _prepare_numpy(case: _ShuffleCase) -> Iterator[_PreparedShuffle]:
+    """Fisher-Yates in place on CPU."""
+    _require_host_memory(case, case.num_bytes)
+    data = torch.ones(case.shape, dtype=case.dtype).numpy()
+    rng = np.random.default_rng(case.seed)
+    yield _PreparedShuffle(op=lambda: rng.shuffle(data), timer=time_cpu_op)
+
+
+@contextmanager
+def _prepare_torch_cpu(case: _ShuffleCase) -> Iterator[_PreparedShuffle]:
+    """Random permutation index on CPU. Takes twice the memory of the dataset, plus the index."""
+    _require_host_memory(case, 2 * case.num_bytes + case.shape[0] * RANDPERM_INDEX_BYTES)
+    yield _PreparedShuffle(op=_get_randperm_op(case, torch.device("cpu")), timer=time_cpu_op)
+
+
+@contextmanager
+def _prepare_torch_cuda(case: _ShuffleCase) -> Iterator[_PreparedShuffle]:
+    """Random permutation index on CUDA. Takes twice the memory of the dataset, plus the index."""
+    index_bytes = case.shape[0] * RANDPERM_INDEX_BYTES
+    peak_index_bytes = case.shape[0] * RANDPERM_PEAK_BYTES
+    _require_cuda_memory(case, case.num_bytes + max(peak_index_bytes, index_bytes + case.num_bytes))
+    yield _PreparedShuffle(op=_get_randperm_op(case, case.device), timer=time_cuda_op)
+
+
+@contextmanager
+def _prepare_povs_cuda(case: _ShuffleCase) -> Iterator[_PreparedShuffle]:
+    """POV Shuffle in place on CUDA."""
+    _require_cuda_memory(case, case.num_bytes)
+    data = torch.ones(case.shape, dtype=case.dtype, device=case.device)
+    options = optim_options_for_dataset(data, case.cuda_options)
+    yield _PreparedShuffle(
+        op=lambda: shuffle(data, iterations=case.iterations, options=options, seed=case.seed),
+        timer=time_cuda_op,
+        options=options,
+        iterations=case.iterations,
     )
 
 
+@contextmanager
+def _prepare_povs_memmap(case: _ShuffleCase) -> Iterator[_PreparedShuffle]:
+    """POV Shuffle in place on a file, with batches being processed on CUDA."""
+    case.memmap_dir.mkdir(parents=True, exist_ok=True)
+    if (free := shutil.disk_usage(case.memmap_dir).free) < case.num_bytes:
+        raise OSError(f"Memmap needs {case.num_bytes} bytes, but only {free} are free on disk")
+
+    with tempfile.TemporaryDirectory(dir=case.memmap_dir) as tmp_dir:
+        path = Path(tmp_dir) / "deck.memmap"
+        data = np.memmap(path, dtype=str(case.dtype).split(".")[-1], mode="w+", shape=case.shape)
+        for start in range(0, len(data), chunk_size := max(1, 2**28 * len(data) // case.num_bytes)):
+            data[start : start + chunk_size] = 1  # Actually write the file, so it's not sparse
+        data.flush()
+
+        options = optim_options_for_dataset(
+            data, (case.memmap_options or Options())._replace(memmap_cuda_device_id=case.device.index)
+        )
+        # A single virtual block covering the whole deck is already shuffled uniformly by 1 iteration
+        _, n_vblocks = get_block_counts(**options._asdict(), deck_size=len(data))
+        iterations = 1 if n_vblocks == 1 else case.iterations
+        yield _PreparedShuffle(
+            op=lambda: shuffle(data, iterations=iterations, options=options, seed=case.seed),
+            timer=time_cpu_op,
+            options=options,
+            iterations=iterations,
+            setup=lambda: _evict_from_page_cache(data, path),  # Start each run by reading from the disk
+        )
+
+
+SHUFFLE_VARIANTS = {
+    "numpy": _prepare_numpy,
+    "torch_cpu": _prepare_torch_cpu,
+    "torch_cuda": _prepare_torch_cuda,
+    "povs_cuda": _prepare_povs_cuda,
+    "povs_memmap": _prepare_povs_memmap,
+}
+
+
+def _get_randperm_op(case: _ShuffleCase, device: torch.device) -> Callable[[], None]:
+    data = torch.ones(case.shape, dtype=case.dtype, device=device)
+    generator = torch.Generator(device=device).manual_seed(case.seed)
+
+    def _op() -> None:
+        data[:] = data[torch.randperm(len(data), device=device, generator=generator)]
+
+    return _op
+
+
+def _require_cuda_memory(case: _ShuffleCase, needed_bytes: int) -> None:
+    if needed_bytes > case.cuda_limit_bytes:
+        raise MemoryError(
+            f"Not attempted: needs {needed_bytes / 2**30:.2f} GiB of GPU memory, "
+            f"over the limit of {case.cuda_limit_bytes / 2**30:.2f} GiB"
+        )
+
+
+def _require_host_memory(case: _ShuffleCase, needed_bytes: int) -> None:
+    if needed_bytes > case.host_limit_bytes:
+        raise MemoryError(
+            f"Not attempted: needs {needed_bytes / 2**30:.2f} GiB of RAM, "
+            f"over the limit of {case.host_limit_bytes / 2**30:.2f} GiB"
+        )
+    available = get_available_host_bytes() - _HOST_MEMORY_RESERVE_BYTES
+    if needed_bytes > available:
+        raise MemoryError(
+            f"Not attempted: needs {needed_bytes / 2**30:.2f} GiB of RAM, which is within the limit, but only {available / 2**30:.2f} GiB are free"
+        )
+
+
+def _evict_from_page_cache(data: np.memmap, path: Path) -> None:
+    """Make the next access to a memmap read from the disk."""
+    data.flush()
+    data._mmap.madvise(mmap.MADV_DONTNEED)  # Unmap the pages, as the kernel doesn't evict mapped ones
+    with path.open("rb") as f:
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
 class _BreakingPointPerDeckSizeResult(NamedTuple):
-    options: FullOptions  # metric_name -> deficit
+    options: Options  # metric_name -> deficit
     sample_deficit: dict[str, int]
     positional_breaking_point: int | None = None
     ngram_breaking_points: dict[NgramSpec, int | None] = {}  # (n, skip) -> iteration | None
@@ -338,7 +534,7 @@ def _ckpt_save_metrics(ds_ckpt: Path | None, name: str, metrics: dict) -> None:
 
 
 class BiasPerIterResult(NamedTuple):
-    options: FullOptions  # options after inference for dataset
+    options: Options  # options after inference for dataset
     sample_deficits: dict[str, int]  # metric_name -> int
 
     baseline_pos_tvd: float

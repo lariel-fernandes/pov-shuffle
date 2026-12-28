@@ -3,38 +3,54 @@ from typing import NamedTuple
 import matplotlib.figure
 import pandas as pd
 
+from povs import Options
+
 from .params import BiasPerIterParams, BreakingPointParams, TimePerDeckSizeParams
 
 
 class TimePerDeckSizeReport(NamedTuple):
-    """POV Shuffle time per deck size experiment report.
+    """Shuffle time per deck size experiment report.
 
     **Results & Metrics**:
 
-    - `plot`: Matplotlib figure showing shuffle time vs deck size for POV Shuffle and Fisher-Yates CUDA baseline,
-              with a secondary y-axis showing the speedup ratio.
+    - `plot`: Matplotlib figure showing shuffle time vs deck size for each variant, on logarithmic scales.
+              Variants have no data points for the deck sizes where they failed (e.g. out of memory).
 
-    - `timings`: DataFrame with one row per deck size. Columns:
+    - `timings`: DataFrame with one row per deck size and variant. Columns:
       - `deck_size`: Number of elements in the deck.
-      - `pov_mean_ms`: Mean POV Shuffle time in milliseconds across timing runs.
-      - `pov_std_ms`: Standard deviation of POV Shuffle time.
-      - `baseline_mean_ms`: Mean Fisher-Yates (CUDA randperm + copy) time in milliseconds.
-      - `baseline_std_ms`: Standard deviation of baseline time.
-      - `speedup`: Ratio `baseline_mean_ms / pov_mean_ms`. Values > 1 mean POV Shuffle is faster.
+      - `dataset_gib`: Size of the dataset in GiB.
+      - `variant`: Shuffle implementation:
+        - `numpy`: Fisher-Yates in place on CPU (``numpy.random.Generator.shuffle``).
+        - `torch_cpu` / `torch_cuda`: Indexing with ``torch.randperm``; needs twice the memory of the dataset.
+        - `povs_cuda`: POV Shuffle in place on CUDA (``povs.torch.shuffle``).
+        - `povs_memmap`: POV Shuffle on a file, with batches processed on CUDA (``povs.memmap.shuffle``); includes reading and writing the disk,
+          with the file being evicted from the RAM cache before each run.
+      - `iterations`: Number of POV Shuffle iterations; empty for the other variants.
+      - `mean_ms`: Mean time in milliseconds across timing runs; empty if failed.
+      - `std_ms`: Standard deviation of the time.
+      - `num_runs`: Number of timing runs. It's lower for slow cases, due to the time budget.
+      - `error`: Error message, if failed.
 
-    - `pov_errors`: Exceptions raised during POV Shuffle timing, keyed by deck size.
-    - `baseline_errors`: Exceptions raised during baseline timing, keyed by deck size.
+    - `memmap_options_per_deck_size`: Resolved POV Shuffle options for memmaps, keyed by deck size.
+    - `errors`: Exceptions raised, keyed by variant and deck size.
     - `cuda_device_name`: Name of the GPU used (e.g. ``"NVIDIA A100 80GB PCIe"``).
     - `cuda_compute_capability`: Compute capability of the GPU as a float (e.g. ``8.9``).
+    - `cuda_memory_gib`: Total GPU memory.
+    - `host_memory_gib`: Total RAM.
+    - `cuda_memory_limit_gib` / `host_memory_limit_gib`: Simulated capacities; same as the total if not limited.
     """
 
     params: TimePerDeckSizeParams
     timings: pd.DataFrame
     plot: matplotlib.figure.Figure
-    pov_errors: dict[int, Exception]
-    baseline_errors: dict[int, Exception]
+    memmap_options_per_deck_size: dict[int, Options]
+    errors: dict[str, dict[int, Exception]]
     cuda_device_name: str
     cuda_compute_capability: float
+    cuda_memory_gib: float
+    host_memory_gib: float
+    cuda_memory_limit_gib: float
+    host_memory_limit_gib: float
 
 
 class BiasPerIterReport(NamedTuple):
