@@ -56,12 +56,25 @@ POVS_CUDA_INSTANCE_SIZES = "32,96,128"  # Add support for these instance sizes, 
 
 ### Shuffle Time
 
-Shuffle time per deck size with 4-iterations POV-shuffle on instances of shape `(128 x float16)`, using the NVIDIA Ada Lovelace architecture.
+Shuffle time per deck size on instances of shape `(128 x float16)`, using an NVIDIA GeForce RTX 2060 (6 GB)
+and RAM artificially limited to 8 GiB. Each variant is measured up to the largest deck size that fits its storage type.
 
-For a fair comparison with the algorithm, which offers close-to-uniform, zero-copy, in-place shuffling,
-the baseline used here is `numpy.shuffle`, which is also a uniform shuffle (Fisher-Yates), performed in-place and without copy.
+<a href="./data/time_per_deck_size/2026-12-28T15:42:45"><img src="./data/time_per_deck_size/2026-12-28T15:42:45/plot.png" alt="Shuffle time per deck size" width="640"></a>
 
-[![alt text](./data/time_per_deck_size/2026-06-13T20:54:09/plot.png)](./data/time_per_deck_size/2026-06-13T20:54:09)
+| Label                        | Processing | Storage | Peak Storage / Dataset Size |
+|------------------------------|------------|---------|-----------------------------|
+| `povs.torch.shuffle (CUDA)`  | CUDA       | VRAM    | 1x                          |
+| `povs.memmap.shuffle (CUDA)` | CUDA       | Disk    | 1x                          |
+| `np.shuffle (CPU)`           | CPU        | RAM     | 1x                          |
+| `torch.randperm (CPU)`       | CPU        | RAM     | 2x                          |
+| `torch.randperm (CUDA)`      | CUDA       | VRAM    | 2x                          |
+
+> [!NOTE]
+> - `povs.torch.shuffle` runs 4 iterations (chosen based on [bias convergence](#bias-convergence)). `povs.memmap.shuffle` runs 1 iteration up to 10M instances, where the
+>   dataset fits in a single virtual block (already a uniform shuffle), and 4 iterations from 20M onwards.
+> - `povs.memmap.shuffle` has 1x storage rate in disk, but also uses VRAM for the batch being processed (2x the batch size), regardless of the dataset size.
+> - The RAM limit is artificial and doesn't restrict the OS cache for the memmap file. With only 8 GiB of actual RAM,
+>   `povs.memmap.shuffle` would take longer at the largest deck size.
 
 ### Bias Convergence
 
